@@ -407,22 +407,8 @@ V.export = () => {
   drawRev();
   $('#imp').onclick = async () => {
     const say = m => { $('#impst').textContent = m; };
-    const c = SYNC.get(); if (!c.url || !c.key) return say('اربط الشيت أولاً بمفتاح المكتب (بطاقة المزامنة)');
     $('#imp').disabled = true; say('جاري الاستيراد...');
-    const tot = { added: 0, updated: 0, flagged: 0, review: 0, pending: 0 }; let note = '';
-    try {
-      for (let round = 0; round < 20; round++) {
-        const j = await SYNC.raw('inbox_pull');
-        if (!j.ok) { note = j.error === 'unauthorized' ? 'مفتاح المكتب غير صحيح' : 'تعذر الاستيراد: ' + j.error; break; }
-        if (!j.events.length) break;
-        const r = WaqidInbox.apply(db, j.events); Object.keys(tot).forEach(k => { tot[k] = round === 0 ? r[k] : tot[k] + r[k]; });
-        if (r.added + r.updated + r.flagged + r.review) save(); else localStorage.setItem(KEY, JSON.stringify(db));
-        const p = await SYNC.flush();
-        if (!p.ok) { note = 'تم الدمج على هذا الجهاز لكن لم يُرفع للشيت (' + (p.error === 'conflict' ? 'يوجد تعديل أحدث على الشيت، استرجع ثم أعد الاستيراد' : p.error) + '). لم يتم تأكيد الاستلام للعميل، وإعادة الاستيراد آمنة.'; break; }
-        if (r.ackable.length) { const k = await SYNC.raw('inbox_ack', { items: r.ackable }); if (!k.ok) { note = 'تعذر تأكيد الاستلام: ' + k.error; break; } }
-        if (!j.more || !r.ackable.length) break;
-      }
-    } catch (e) { note = 'لا يوجد اتصال'; }
+    const { tot, note } = await runImport();
     $('#imp').disabled = false; drawRev();
     say(note || (tot.added + tot.updated + tot.flagged + tot.review + tot.pending === 0 ? 'لا يوجد جديد من العملاء' : `تم: ${tot.added} جديد، ${tot.updated} معدّل، ${tot.flagged} بانتظار موافقتك على الحذف، ${tot.review} للمراجعة${tot.pending ? '، ' + tot.pending + ' ينتظر سجلاً مرتبطاً به' : ''}.`));
   };
@@ -450,11 +436,44 @@ V.lists = () => {
 };
 
 /* ---------- router ---------- */
+let importing = false, lastAuto = 0;
+async function runImport() {
+  const c = SYNC.get(); if (!c.url || !c.key) return { note: 'اربط الشيت أولاً بمفتاح المكتب (بطاقة المزامنة)', tot: null };
+  if (importing) return { note: 'الاستيراد شغال الآن', tot: null };
+  importing = true;
+  const tot = { added: 0, updated: 0, flagged: 0, review: 0, pending: 0 }; let note = '';
+  try {
+    for (let round = 0; round < 20; round++) {
+      const j = await SYNC.raw('inbox_pull');
+      if (!j.ok) { note = j.error === 'unauthorized' ? 'مفتاح المكتب غير صحيح' : 'تعذر الاستيراد: ' + j.error; break; }
+      if (!j.events.length) break;
+      const r = WaqidInbox.apply(db, j.events); Object.keys(tot).forEach(k => { tot[k] = round === 0 ? r[k] : tot[k] + r[k]; });
+      if (r.added + r.updated + r.flagged + r.review) save(); else localStorage.setItem(KEY, JSON.stringify(db));
+      const p = await SYNC.flush();
+      if (!p.ok) { note = 'تم الدمج على هذا الجهاز لكن لم يُرفع للشيت (' + (p.error === 'conflict' ? 'يوجد تعديل أحدث على الشيت، استرجع ثم أعد الاستيراد' : p.error) + '). لم يتم تأكيد الاستلام للعميل، وإعادة الاستيراد آمنة.'; break; }
+      if (r.ackable.length) { const k = await SYNC.raw('inbox_ack', { items: r.ackable }); if (!k.ok) { note = 'تعذر تأكيد الاستلام: ' + k.error; break; } }
+      if (!j.more || !r.ackable.length) break;
+    }
+  } catch (e) { note = 'لا يوجد اتصال'; }
+  importing = false; return { tot, note };
+}
+// Automatic import: when the app opens, comes back to the screen, goes online, and every 10 minutes while it is open.
+async function autoImport() {
+  const c = SYNC.get(); if (!c.url || !c.key || !navigator.onLine || importing || Date.now() - lastAuto < 60000) return;
+  lastAuto = Date.now();
+  let r; try { r = await runImport(); } catch (e) { return; }
+  if (!r.tot) return;
+  const n = r.tot.added + r.tot.updated + r.tot.flagged + r.tot.review;
+  if (n) { toast('وصل من العميل ' + n + ' تحديث'); if (!/^#\/(new|view|add)/.test(location.hash)) route(); }
+}
 function route() {
   const parts = (location.hash || '#/home').slice(2).split('/'); const name = parts[0] || 'home';
   document.querySelectorAll('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.t === name || (['new', 'view'].includes(name) && a.dataset.t === 'add') || (name === 'lists' && a.dataset.t === 'export')));
   (V[name] || V.home)(...parts.slice(1)); window.scrollTo(0, 0);
 }
 load(); window.addEventListener('hashchange', route); route(); CLIENT.flush();
+setTimeout(autoImport, 2500); setInterval(autoImport, 600000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') autoImport(); });
+window.addEventListener('online', () => setTimeout(autoImport, 1500));
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
