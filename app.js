@@ -461,6 +461,8 @@ async function runImport() {
 async function autoImport() {
   const c = SYNC.get(); if (!c.url || !c.key || !navigator.onLine || importing || Date.now() - lastAuto < 60000) return;
   lastAuto = Date.now();
+  let cu = null; try { cu = await SYNC.catchUp(); } catch (e) {}
+  if (cu && cu.pulled) { toast('وصلت تحديثات جديدة'); if (!/^#\/(new|view|add)/.test(location.hash)) route(); }
   let r; try { r = await runImport(); } catch (e) { return; }
   if (!r.tot) return;
   const n = r.tot.added + r.tot.updated + r.tot.flagged + r.tot.review;
