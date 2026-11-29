@@ -40,7 +40,9 @@ function doPost(e) {
       writeTable_(ss, 'مستخلصات', null, db.bills, null);
       writeTable_(ss, 'حركات', null, db.journal, null);
       writeTable_(ss, 'خدمات', ['الخدمة'], (db.services || []).map(function (s) { return { s: s }; }), ['s']);
-      return out({ ok: true, rev: rev + 1 });
+      var feed = null;
+      try { feed = feedWorkbook_(db); } catch (fx) { feed = { error: String(fx && fx.message || fx).slice(0, 200) }; } // a feed problem never blocks the sync
+      return out({ ok: true, rev: rev + 1, feed: feed });
     }
     return out({ ok: false, error: 'unknown_action' });
   } finally { lock.releaseLock(); }
@@ -177,4 +179,71 @@ function inboxAck_(ss, items) {
     for (var i = 0; i < ids.length; i++) if (by[kind][String(ids[i][0])] && marks[i][0] === '') { s.getRange(2 + i, mc).setValue(now); n++; }
   }
   return { ok: true, n: n };
+}
+
+
+/* ---- Optional: keep the owner's finance workbook (Google Sheets copy) in step with the app. ----
+   Set the Script property WORKBOOK_ID to the workbook's id to turn it on; delete the property to turn it off.
+   After each owner push, the yellow input columns are rewritten from the app data (values only).
+   Formulas, lists, styles and the dashboard are never touched. The app is the source of truth: anything typed
+   by hand into those yellow columns is replaced at the next push. */
+var FEED = {
+  'العملاء': { cap: 100, data: 'clients', f: [['B', 'name', 's'], ['C', 'phone', 's'], ['D', 'entity', 's'], ['E', 'address', 's'], ['F', 'agreeDate', 'd'], ['G', 'endDate', 'd'], ['H', 'notes', 's']] },
+  'العقود': { cap: 100, data: 'contracts', f: [['B', 'name', 's'], ['C', 'client', 's'], ['D', 'service', 's'], ['E', 'date', 'd'], ['F', 'status', 's'], ['G', 'value', 'n'], ['H', 'retention', 'p'], ['U', 'notes', 's']] },
+  'المستخلصات': { cap: 300, data: 'bills', f: [['B', 'project', 's'], ['C', 'item', 's'], ['D', 'no', 's'], ['E', 'date', 'd'], ['F', 'days', 'n'], ['G', 'value', 'n'], ['H', 'notes', 's']] },
+  'الحركات': { cap: 1000, data: 'journal', f: [['B', 'date', 'd'], ['C', 'type', 's'], ['D', 'project', 's'], ['E', 'item', 's'], ['F', 'amount', 'n'], ['G', 'method', 's'], ['H', 'docNo', 's'], ['I', 'notes', 's']] }
+};
+function feedVal_(v, kind, tz) {
+  if (v === undefined || v === null || v === '') return '';
+  if (kind === 'n') { var n = Number(v); return isNaN(n) ? '' : n; }
+  if (kind === 'p') { var q = Number(v); return isNaN(q) ? '' : q / 100; }
+  if (kind === 'd') { return /^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? Utilities.parseDate(String(v), tz, 'yyyy-MM-dd') : String(v); }
+  return String(v);
+}
+function feedWorkbook_(db) {
+  var id = PropertiesService.getScriptProperties().getProperty('WORKBOOK_ID');
+  if (!id) return { skipped: true };
+  var wb = SpreadsheetApp.openById(id), tz = wb.getSpreadsheetTimeZone(), rep = {};
+  Object.keys(FEED).forEach(function (name) {
+    var spec = FEED[name], sh = wb.getSheetByName(name); if (!sh) throw new Error('sheet missing: ' + name);
+    var rows = db[spec.data] || []; if (rows.length > spec.cap) throw new Error(name + ': ' + rows.length + ' rows exceed ' + spec.cap);
+    spec.f.forEach(function (c) {
+      var rng = sh.getRange(c[0] + '7:' + c[0] + (6 + spec.cap));
+      rng.clearDataValidations(); // the converted workbook's dependent dropdowns (OFFSET named lists) do not work in Google Sheets and would refuse valid values; the app is the only writer here
+      rng.clearContent();
+      if (!rows.length) return;
+      var vals = rows.map(function (r) { return [feedVal_(r[c[1]], c[2], tz)]; });
+      var part = sh.getRange(c[0] + '7:' + c[0] + (6 + rows.length));
+      part.setValues(vals);
+    });
+    rep[name] = rows.length;
+  });
+  var ls = wb.getSheetByName('القوائم');
+  if (ls && Array.isArray(db.services)) { var sv = []; for (var k = 0; k < 12; k++) sv.push([db.services[k] || '']); ls.getRange('B5:B16').setValues(sv); rep['services'] = Math.min(12, db.services.length); }
+  SpreadsheetApp.flush();
+  return { ok: true, rows: rep };
+}
+
+/* ---- Email Omar when the client has recorded something that is not imported yet. ----
+   Run installNotify() once from the editor (it creates a 15-minute timer). It sends one short email per new batch,
+   with counts only and no client data. Delete the timer in Triggers to stop it. */
+function installNotify() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'notifyNewEntries') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('notifyNewEntries').timeBased().everyMinutes(15).create();
+}
+function notifyNewEntries() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet(), p = PropertiesService.getScriptProperties(), total = 0, parts = [];
+  for (var kind in INBOX) {
+    var cf = INBOX[kind], s = ss.getSheetByName(cf.sheet); if (!s) continue;
+    var last = s.getLastRow(), mc = markCol_(cf); if (last < 2) continue;
+    var marks = s.getRange(2, mc, last - 1, 1).getValues(), ids = s.getRange(2, 2, last - 1, 1).getValues(), n = 0;
+    for (var i = 0; i < marks.length; i++) if (marks[i][0] === '' && ids[i][0] !== '') n++;
+    if (n) { total += n; parts.push(cf.sheet + ': ' + n); }
+  }
+  var prev = +p.getProperty('NOTIFIED') || 0;
+  if (total === 0) { if (prev) p.setProperty('NOTIFIED', '0'); return; }
+  if (total <= prev) return;
+  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'واقد: وصل ' + total + ' إدخال جديد من العميل',
+    'سجّل العميل إدخالات جديدة في تطبيق واقد.\n' + parts.join('\n') + '\n\nتدخل تلقائياً في بياناتك وفي شيت النظام المالي عند فتح التطبيق.\nhttps://accounting-capsule.github.io/waqid-app/');
+  p.setProperty('NOTIFIED', String(total));
 }
