@@ -29,23 +29,33 @@ function doPost(e) {
     if (req.action === 'inbox_pull') return out(inboxPull_(ss, 200));
     if (req.action === 'inbox_ack') return out(inboxAck_(ss, req.items));
     if (req.action === 'push') {
-      if (+req.baseRev !== rev) return out({ ok: false, error: 'conflict', rev: rev });
-      var db = req.db;
+      var db = req.db, merged = false;
       if (!db || !Array.isArray(db.clients) || !Array.isArray(db.contracts) || !Array.isArray(db.bills) || !Array.isArray(db.journal)) return out({ ok: false, error: 'bad_data' });
-      var cur = readSnap_(ss, SNAP);
-      if (cur) writeSnap_(ss, PREV, cur, rev); // keep the previous version as a safety copy
-      writeSnap_(ss, SNAP, db, rev + 1);
-      writeTable_(ss, 'عملاء', ['الاسم', 'الهاتف', 'الجهة', 'العنوان', 'تاريخ الاتفاق', 'تاريخ الانتهاء', 'ملاحظات', 'ملاحظة النظام'], db.clients, ['name', 'phone', 'entity', 'address', 'agreeDate', 'endDate', 'notes', 'clientDeleted']);
-      writeTable_(ss, 'عقود', null, db.contracts, null);
-      writeTable_(ss, 'مستخلصات', null, db.bills, null);
-      writeTable_(ss, 'حركات', null, db.journal, null);
-      writeTable_(ss, 'خدمات', ['الخدمة'], (db.services || []).map(function (s) { return { s: s }; }), ['s']);
-      var feed = null;
-      try { feed = feedWorkbook_(db); } catch (fx) { feed = { error: String(fx && fx.message || fx).slice(0, 200) }; } // a feed problem never blocks the sync
-      return out({ ok: true, rev: rev + 1, feed: feed });
+      if (+req.baseRev !== rev) { // the phone is behind. If the only newer versions came from the server-side import, merge them into the phone's data instead of refusing
+        var m = mergeStale_(ss, +req.baseRev, rev, db);
+        if (!m) return out({ ok: false, error: 'conflict', rev: rev });
+        db = m; merged = true;
+      }
+      var feed = commit_(ss, db, rev + 1);
+      return out({ ok: true, rev: rev + 1, feed: feed, merged: merged });
     }
     return out({ ok: false, error: 'unknown_action' });
   } finally { lock.releaseLock(); }
+}
+
+
+function commit_(ss, db, rev) { // writes the snapshot, the readable tabs and the finance workbook
+  var cur = readSnap_(ss, SNAP);
+  if (cur) writeSnap_(ss, PREV, cur, readRev_(ss)); // keep the previous version as a safety copy
+  writeSnap_(ss, SNAP, db, rev);
+  writeTable_(ss, 'عملاء', ['الاسم', 'الهاتف', 'الجهة', 'العنوان', 'تاريخ الاتفاق', 'تاريخ الانتهاء', 'ملاحظات', 'ملاحظة النظام'], db.clients, ['name', 'phone', 'entity', 'address', 'agreeDate', 'endDate', 'notes', 'clientDeleted']);
+  writeTable_(ss, 'عقود', null, db.contracts, null);
+  writeTable_(ss, 'مستخلصات', null, db.bills, null);
+  writeTable_(ss, 'حركات', null, db.journal, null);
+  writeTable_(ss, 'خدمات', ['الخدمة'], (db.services || []).map(function (s) { return { s: s }; }), ['s']);
+  var feed = null;
+  try { feed = feedWorkbook_(db); } catch (fx) { feed = { error: String(fx && fx.message || fx).slice(0, 200) }; } // a feed problem never blocks the sync
+  return feed;
 }
 
 function sheet_(ss, name) { return ss.getSheetByName(name) || ss.insertSheet(name); }
@@ -224,26 +234,142 @@ function feedWorkbook_(db) {
   return { ok: true, rows: rep };
 }
 
-/* ---- Email Omar when the client has recorded something that is not imported yet. ----
-   Run installNotify() once from the editor (it creates a 15-minute timer). It sends one short email per new batch,
-   with counts only and no client data. Delete the timer in Triggers to stop it. */
+/* ---- Server-side import: no phone, no app, nothing to press. ----
+   A 5-minute timer reads the client's new rows, merges them into the owner data with the same rules as the app
+   (inbox core below), writes the sheet tabs and the finance workbook, confirms the rows, and emails Omar counts only.
+   Client deletes are only marked and wait for Omar's approval in the app. Run installNotify() once to start the timer. */
+var SRVLOG = '_srvlog', KINDS = ['clients', 'contracts', 'bills', 'journal'];
 function installNotify() {
-  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'notifyNewEntries') ScriptApp.deleteTrigger(t); });
-  ScriptApp.newTrigger('notifyNewEntries').timeBased().everyMinutes(15).create();
+  ScriptApp.getProjectTriggers().forEach(function (t) { var h = t.getHandlerFunction(); if (h === 'notifyNewEntries' || h === 'serverImport') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('serverImport').timeBased().everyMinutes(5).create();
 }
-function notifyNewEntries() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet(), p = PropertiesService.getScriptProperties(), total = 0, parts = [];
-  for (var kind in INBOX) {
-    var cf = INBOX[kind], s = ss.getSheetByName(cf.sheet); if (!s) continue;
-    var last = s.getLastRow(), mc = markCol_(cf); if (last < 2) continue;
-    var marks = s.getRange(2, mc, last - 1, 1).getValues(), ids = s.getRange(2, 2, last - 1, 1).getValues(), n = 0;
-    for (var i = 0; i < marks.length; i++) if (marks[i][0] === '' && ids[i][0] !== '') n++;
-    if (n) { total += n; parts.push(cf.sheet + ': ' + n); }
+function recMap_(db) {
+  var m = {}; KINDS.forEach(function (k) { (db[k] || []).forEach(function (r) { if (r && r._id) m[k + ':' + r._id] = JSON.stringify(r); }); }); return m;
+}
+function srvRevs_() { try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('SRVREVS') || '[]'); } catch (x) { return []; } }
+function serverImport() {
+  var lock = LockService.getScriptLock(); lock.waitLock(25000);
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet(), tot = { added: 0, updated: 0, flagged: 0, review: 0, pending: 0 };
+    for (var round = 0; round < 5; round++) {
+      var rev = readRev_(ss), db = readSnap_(ss, SNAP); if (!db) return { skipped: 'no_snapshot' };
+      var j = inboxPull_(ss, 200); if (!j.events.length) break;
+      var before = recMap_(db), logHead = db.log && db.log[0] ? JSON.stringify(db.log[0]) : '';
+      var r = WaqidInbox.apply(db, j.events);
+      Object.keys(tot).forEach(function (k) { tot[k] += r[k]; });
+      if (r.added + r.updated + r.flagged + r.review) {
+        var after = recMap_(db), rows = [];
+        KINDS.forEach(function (k) { (db[k] || []).forEach(function (x) { var key = k + ':' + x._id; if (x._id && after[key] !== before[key]) rows.push([rev + 1, k, after[key]]); }); });
+        for (var q = 0; q < Math.min(50, (db.log || []).length); q++) { if (JSON.stringify(db.log[q]) === logHead) break; rows.push([rev + 1, 'log', JSON.stringify(db.log[q])]); }
+        commit_(ss, db, rev + 1);
+        var s = sheet_(ss, SRVLOG), keep = s.getLastRow() ? s.getRange(1, 1, s.getLastRow(), 3).getValues() : [];
+        keep = keep.concat(rows).slice(-400); s.clear(); s.getRange(1, 1, keep.length, 3).setValues(keep); s.hideSheet();
+        var p = PropertiesService.getScriptProperties(), rv = srvRevs_(); rv.push(rev + 1); p.setProperty('SRVREVS', JSON.stringify(rv.slice(-60)));
+      }
+      if (r.ackable.length) inboxAck_(ss, r.ackable);
+      if (!j.more || !r.ackable.length) break;
+    }
+    var n = tot.added + tot.updated + tot.flagged + tot.review;
+    if (n) {
+      var lines = ['تم استيراد إدخالات العميل تلقائياً إلى بياناتك وإلى شيت النظام المالي. لا تحتاج لفعل شيء.', 'إضافة: ' + tot.added, 'تعديل: ' + tot.updated];
+      if (tot.flagged) lines.push('طلبات حذف من العميل بانتظار موافقتك في التطبيق: ' + tot.flagged);
+      if (tot.review) lines.push('بحاجة لمراجعتك في التطبيق: ' + tot.review);
+      try { MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'واقد: تم استيراد ' + n + ' إدخال من العميل', lines.join('\n') + '\n\nhttps://accounting-capsule.github.io/waqid-app/'); } catch (mx) {}
+    }
+    return tot;
+  } finally { lock.releaseLock(); }
+}
+function mergeStale_(ss, baseRev, rev, db) {
+  if (!(baseRev >= 0) || baseRev >= rev) return null;
+  var revs = srvRevs_(); for (var v = baseRev + 1; v <= rev; v++) if (revs.indexOf(v) < 0) return null; // someone else wrote in between: a real conflict
+  var s = ss.getSheetByName(SRVLOG), cur = readSnap_(ss, SNAP); if (!s || !cur || !s.getLastRow()) return null;
+  var rows = s.getRange(1, 1, s.getLastRow(), 3).getValues(), logAdd = [];
+  db.trash = db.trash || []; db.log = db.log || []; db.services = db.services || []; db.inboxApplied = db.inboxApplied || []; db.inboxReview = db.inboxReview || [];
+  rows.forEach(function (row) {
+    if (+row[0] <= baseRev) return;
+    var rec; try { rec = JSON.parse(row[2]); } catch (x) { return; }
+    if (row[1] === 'log') { logAdd.push(rec); return; }
+    var arr = db[row[1]]; if (!Array.isArray(arr) || !rec || !rec._id) return;
+    if (db.trash.some(function (t) { return t.kind === row[1] && t.rec && t.rec._id === rec._id; })) return; // the owner already deleted it on the phone
+    for (var i = 0; i < arr.length; i++) if (arr[i]._id === rec._id) { arr[i] = rec; return; }
+    arr.push(rec);
+  });
+  db.log = logAdd.concat(db.log).slice(0, 300);
+  var seen = {}; db.inboxApplied.forEach(function (e) { seen[e] = 1; }); (cur.inboxApplied || []).forEach(function (e) { if (!seen[e]) db.inboxApplied.push(e); });
+  var rs = {}; db.inboxReview.forEach(function (e) { rs[e.evid] = 1; }); (cur.inboxReview || []).forEach(function (e) { if (!rs[e.evid]) db.inboxReview.push(e); });
+  (cur.services || []).forEach(function (x) { if (db.services.indexOf(x) < 0 && db.services.length < 12) db.services.push(x); });
+  return db;
+}
+
+/* ---- Inbox core (a copy of inbox.js from the app; the same merge rules run here and on the phone) ---- */
+/* Waqid inbox import: merges the client's events (from the office sheet inbox tabs) into the app data.
+   Adds new records, updates edited ones, and only MARKS client deletes ("محذوف من العميل"). Nothing is removed until the owner approves. */
+(function (root) {
+  const ORDER = ['clients', 'contracts', 'bills', 'journal'];
+  const FIELDS = { clients: ['name', 'phone', 'entity', 'address', 'agreeDate', 'endDate', 'notes'], contracts: ['name', 'client', 'service', 'date', 'status', 'value', 'retention', 'notes'], bills: ['project', 'item', 'no', 'date', 'days', 'value', 'notes'], journal: ['date', 'type', 'project', 'item', 'amount', 'method', 'docNo', 'notes'] };
+  const NUM = { clients: [], contracts: ['value', 'retention'], bills: ['days', 'value'], journal: ['amount'] };
+  const LABEL = { clients: 'عميل', contracts: 'عقد / مشروع', bills: 'مستخلص / دفعة', journal: 'حركة' };
+  const TITLE = { clients: x => x.name, contracts: x => x.name, bills: x => `${x.item || ''} ${x.no ? '#' + x.no : ''}`.trim() + ' · ' + (x.project || ''), journal: x => `${x.item || ''} · ${x.date || ''}` };
+  const FLAG = 'محذوف من العميل';
+  const ID = /^[A-Za-z0-9_-]{4,40}$/, EV = /^[A-Za-z0-9_-]{6,40}$/;
+  function clean(kind, rec) {
+    const o = {}; rec = rec && typeof rec === 'object' ? rec : {};
+    FIELDS[kind].forEach(k => {
+      let v = rec[k]; if (v === undefined || v === null) v = '';
+      if (NUM[kind].includes(k)) { const n = parseFloat(v); v = isFinite(n) ? n : (k === 'retention' ? 0 : (k === 'days' ? 30 : '')); } else v = String(v).slice(0, 500);
+      o[k] = v;
+    });
+    return o;
   }
-  var prev = +p.getProperty('NOTIFIED') || 0;
-  if (total === 0) { if (prev) p.setProperty('NOTIFIED', '0'); return; }
-  if (total <= prev) return;
-  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'واقد: وصل ' + total + ' إدخال جديد من العميل',
-    'سجّل العميل إدخالات جديدة في تطبيق واقد.\n' + parts.join('\n') + '\n\nتدخل تلقائياً في بياناتك وفي شيت النظام المالي عند فتح التطبيق.\nhttps://accounting-capsule.github.io/waqid-app/');
-  p.setProperty('NOTIFIED', String(total));
+  function apply(db, events, now) {
+    now = now || new Date().toISOString();
+    ORDER.forEach(k => { db[k] = db[k] || []; }); db.trash = db.trash || []; db.log = db.log || []; db.services = db.services || [];
+    db.inboxApplied = db.inboxApplied || []; db.inboxReview = db.inboxReview || [];
+    const done = new Set(db.inboxApplied);
+    const res = { added: 0, updated: 0, flagged: 0, review: 0, already: 0, superseded: 0, pending: 0, ackable: [] };
+    const log = (what, kind, rec) => { db.log.unshift({ t: now, what, kind: LABEL[kind], name: TITLE[kind](rec) }); db.log = db.log.slice(0, 300); };
+    const good = (events || []).filter(e => e && ORDER.includes(e.kind) && (e.op === 'upsert' || e.op === 'delete') && EV.test(String(e.evid)) && ID.test(String(e.id)));
+    good.sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind)); // clients first, so contracts and bills find their parent
+    const finish = e => { db.inboxApplied.push(e.evid); done.add(e.evid); res.ackable.push({ kind: e.kind, evid: e.evid }); };
+    const toReview = (e, reason, rec) => { db.inboxReview.push({ t: now, kind: e.kind, id: e.id, evid: e.evid, reason, rec }); res.review++; finish(e); };
+    const last = {}; good.forEach((e, n) => { last[e.kind + ':' + e.id] = n; }); // several events for one record: only the newest counts, older ones are history
+    good.forEach((e, n) => {
+      if (done.has(e.evid)) { res.already++; res.ackable.push({ kind: e.kind, evid: e.evid }); return; }
+      if (last[e.kind + ':' + e.id] !== n) { res.superseded++; finish(e); return; }
+      const arr = db[e.kind], i = arr.findIndex(r => r._id === e.id);
+      if (e.op === 'delete') {
+        if (i >= 0 && !arr[i].clientDeleted) { arr[i].clientDeleted = FLAG; res.flagged++; log('طلب حذف من العميل', e.kind, arr[i]); }
+        finish(e); return;
+      }
+      const rec = clean(e.kind, e.rec);
+      if (i < 0 && db.trash.some(t => t.kind === e.kind && t.rec && t.rec._id === e.id)) return toReview(e, 'سبق حذفه من المكتب', rec);
+      if (e.kind === 'contracts' && !db.clients.some(c => c.name === rec.client)) { res.pending++; return; }
+      if (e.kind === 'bills' && !db.contracts.some(c => c.name === rec.project)) { res.pending++; return; }
+      if (e.kind === 'journal' && rec.type !== 'مصروف عمومي' && !db.contracts.some(c => c.name === rec.project)) { res.pending++; return; }
+      if (i < 0 && e.kind === 'clients' && db.clients.some(c => c.name === rec.name)) return toReview(e, 'عميل بنفس الاسم موجود بالفعل', rec);
+      if (i < 0 && e.kind === 'contracts' && db.contracts.some(c => c.name === rec.name)) return toReview(e, 'مشروع بنفس الاسم موجود بالفعل', rec);
+      if (i < 0 && e.kind === 'clients' && !rec.name) return toReview(e, 'بدون اسم', rec);
+      if (e.kind === 'contracts' && rec.service && !db.services.includes(rec.service) && db.services.length < 12) db.services.push(rec.service);
+      if (i >= 0) {
+        const old = arr[i];
+        if (e.kind === 'clients' && old.name !== rec.name) db.contracts.forEach(c => { if (c.client === old.name) c.client = rec.name; });
+        if (e.kind === 'contracts' && old.name !== rec.name) { db.bills.forEach(b => { if (b.project === old.name) b.project = rec.name; }); db.journal.forEach(j => { if (j.project === old.name) j.project = rec.name; }); }
+        const same = FIELDS[e.kind].every(k => old[k] === rec[k]) && !old.clientDeleted;
+        Object.assign(old, rec); delete old.clientDeleted;
+        if (!same) { res.updated++; log('تعديل من العميل', e.kind, old); }
+      } else { arr.push(Object.assign({ _id: e.id }, rec)); res.added++; log('إضافة من العميل', e.kind, rec); }
+      finish(e);
+    });
+    db.inboxApplied = db.inboxApplied.slice(-3000);
+    return res;
+  }
+  const flagged = db => ORDER.reduce((a, k) => a.concat((db[k] || []).map((x, i) => ({ kind: k, i, x })).filter(r => r.x.clientDeleted)), []);
+  if (typeof module !== 'undefined') module.exports = { apply, flagged, FLAG, LABEL, TITLE }; else root.WaqidInbox = { apply, flagged, FLAG, LABEL, TITLE };
+})(this);
+
+function selfTest() { // pure in-memory check of the import core; writes nothing
+  var db = { clients: [], contracts: [], bills: [], journal: [], services: [] };
+  var r = WaqidInbox.apply(db, [{ kind: 'clients', evid: 'selftest1', op: 'upsert', id: 'selftest1', rec: { name: 'x' } }]);
+  if (r.added !== 1 || db.clients.length !== 1) throw new Error('selfTest failed');
+  return 'ok';
 }
